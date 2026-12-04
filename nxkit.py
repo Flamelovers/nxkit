@@ -228,6 +228,23 @@ def keep_shader_ios(ipa, work, info):
 
 
 # ---- PC: prepare the build kit ----
+def reset_checkout(repo):
+    """The nxnative checkout back to its commit, without nxkit's patches: a checkout an earlier run left patched would fail every patch's reverse check, because patches over
+    the same file are only reversible in reverse order"""
+    repo = Path(repo)
+    run(['git', '-C', repo, 'reset', '-q', '--hard', 'HEAD'])
+    for p in sorted((HERE / 'patches').rglob('*.patch')):   # files a patch creates are untracked, so the reset leaves them
+        for m in re.finditer(r'^--- /dev/null\n\+\+\+ b/(\S+)', p.read_text(encoding='utf-8').replace('\r\n', '\n'), re.M):
+            (repo / m.group(1)).unlink(missing_ok=True)
+
+
+def clean_checkout(repo):
+    """A checkout prepare can import from: at its commit, with the general patches applied. prepare imports nxnative's modules before it applies the game's patches, so a reset
+    repository would import unpatched modules (the Windows RomFS path handling among them)"""
+    reset_checkout(repo)
+    apply_patches(repo)
+
+
 def prepare(repo, commit, nsp_dir, keys, kit_zip, package=None, app_name=None, language=None, bundle_id=None, show_fps=True, shader_ios=None):
     """nxnative's main() (scripts/build_ipa_from_nsp.py) up to the first step that needs a Mac, then the kit. Returns the merge info (also saved as <id>_build/nxkit.json)"""
     B, gamemod, pg, nacp = load_nxnative(repo)
@@ -744,6 +761,11 @@ def setup_cmd(a):
 
 
 def main(argv=None):
+    # nxnative writes a child process's output to its log as text while decoding it with errors='replace'; on Windows with a CJK code page (GBK) that
+    # replacement character cannot be encoded and the step dies. Run this CLI in Python's UTF-8 mode, where such a file is UTF-8.
+    if os.name == 'nt' and not sys.flags.utf8_mode and not os.environ.get('NXKIT_UTF8'):
+        os.environ['PYTHONUTF8'] = '1'; os.environ['NXKIT_UTF8'] = '1'
+        os.execv(sys.executable, [sys.executable, *sys.argv])
     ap = argparse.ArgumentParser(description=__doc__.split('\n')[0])
     sub = ap.add_subparsers(dest='cmd', required=True)
     s = sub.add_parser('setup', help='one-time setup on the PC')
@@ -786,6 +808,7 @@ def main(argv=None):
             repo = Path(a.repo).resolve()
             commit = run(['git', '-C', repo, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
             if CONFIG.is_file(): tool_env(load_config()['home'])
+            clean_checkout(repo)
             prepare(repo, commit, a.nsp_dir, a.keys, Path(a.out).resolve(), a.package, a.app_name, a.language, a.bundle_id, shader_ios=a.shader_ios)
         elif a.cmd == 'build': build(Path(a.repo).resolve(), a.kit_dir, a.out)
         elif a.cmd == 'merge':
