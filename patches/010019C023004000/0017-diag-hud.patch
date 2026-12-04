@@ -1,0 +1,145 @@
+diff --git a/dm/gfx/nvn/nvn_mtl.m b/dm/gfx/nvn/nvn_mtl.m
+index 7d9d7850..9409e45a 100644
+--- a/dm/gfx/nvn/nvn_mtl.m
++++ b/dm/gfx/nvn/nvn_mtl.m
+@@ -11563,12 +11563,18 @@ static id<MTLTexture> present_raw_src(id<MTLTexture> src) {
+ // The rectangle of the canvas (dw x dh) the picture (cw x ch) is drawn into: the picture's aspect ratio kept and centred, black bars in the rest (no stretching when the screen's ratio
+ // differs from the game's, e.g. iPhone about 19.5:9 against the game's 16:9); when the ratios differ by under 1 % (the remainder from a game width that is a multiple of 8 in the
+ // full-screen setup, e.g. 1952x900 against 2868x1320 differs by 0.17 %) the whole canvas, leaving no border of a few pixels
++extern int dm_diag_present[8], dm_diag_fill;   // front_ios.m: the diagnostic HUD (temporary)
+ static MTLViewport present_viewport(double cw, double ch, double dw, double dh) {
+     static int fill = -1; if (fill < 0) { const char *e = getenv("DM_VK_FILL"); fill = e && *e ? atoi(e) : 2; }   // Until Then fills and crops by default; DM_VK_FILL=0 letterboxes, 1 stretches
+-    if (fill == 1) return (MTLViewport){0, 0, dw, dh, 0, 1};   // DM_VK_FILL=1: stretch to the whole screen
+-    double s = fill == 2 ? fmax(dw / cw, dh / ch) : fmin(dw / cw, dh / ch);   // 2: fill the screen and crop the excess
+-    MTLViewport vp = {floor((dw - cw * s) / 2), floor((dh - ch * s) / 2), round(cw * s), round(ch * s), 0, 1};
+-    if (fabs((dw / dh) / (cw / ch) - 1) < 0.01) vp = (MTLViewport){0, 0, dw, dh, 0, 1};
++    MTLViewport vp;
++    if (fill == 1) vp = (MTLViewport){0, 0, dw, dh, 0, 1};   // DM_VK_FILL=1: stretch to the whole screen
++    else {
++        double s = fill == 2 ? fmax(dw / cw, dh / ch) : fmin(dw / cw, dh / ch);   // 2: fill the screen and crop the excess
++        vp = (MTLViewport){floor((dw - cw * s) / 2), floor((dh - ch * s) / 2), round(cw * s), round(ch * s), 0, 1};
++        if (fabs((dw / dh) / (cw / ch) - 1) < 0.01) vp = (MTLViewport){0, 0, dw, dh, 0, 1};
++    }
++    dm_diag_present[0] = (int)vp.originX; dm_diag_present[1] = (int)vp.originY; dm_diag_present[2] = (int)vp.width; dm_diag_present[3] = (int)vp.height;
++    dm_diag_present[4] = (int)dw; dm_diag_present[5] = (int)dh; dm_diag_present[6] = (int)cw; dm_diag_present[7] = (int)ch; dm_diag_fill = fill;
+     return vp;
+ }
+ // The valid source rectangle of a present (x, y, width, height; the crop of nvnWindowSetCrop, zero = the whole texture); 0 when it lies outside the texture
+diff --git a/dm/gfx/vk/hle_vk.m b/dm/gfx/vk/hle_vk.m
+index 382e35ba..b22f306d 100644
+--- a/dm/gfx/vk/hle_vk.m
++++ b/dm/gfx/vk/hle_vk.m
+@@ -401,6 +401,7 @@ VK(vkCreateViSurfaceNN, VkResult, VkInstance i, const VkViSurfaceCreateInfoNN *c
+     VLOG("CreateViSurfaceNN window %p", ci->window); return VK_SUCCESS;
+ }
+ VK(vkDestroySurfaceKHR, void, VkInstance i, VkSurfaceKHR s, const VkAllocationCallbacks *a) { (void)i; (void)a; free(s); }
++extern int dm_diag_surf[2], dm_diag_swap[2], dm_diag_gamevp[4], dm_diag_vpn, dm_diag_crop[4];   // front_ios.m: the diagnostic HUD (temporary)
+ VK(vkGetPhysicalDeviceSurfaceSupportKHR, VkResult, VkPhysicalDevice pd, uint32_t fam, VkSurfaceKHR s, VkBool32 *ok) { (void)pd; (void)s; *ok = fam == 0; return VK_SUCCESS; }
+ VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, VkSurfaceCapabilitiesKHR *c) {
+     (void)pd; (void)s; memset(c, 0, sizeof *c);
+@@ -409,6 +410,7 @@ VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR, VkResult, VkPhysicalDevice pd, VkS
+     c->maxImageArrayLayers = 1; c->currentTransform = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR; c->supportedCompositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+     c->supportedTransforms = VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR | VK_SURFACE_TRANSFORM_INHERIT_BIT_KHR;
+     c->supportedUsageFlags = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
++    dm_diag_surf[0] = (int)c->currentExtent.width; dm_diag_surf[1] = (int)c->currentExtent.height;
+     return VK_SUCCESS;
+ }
+ VK(vkGetPhysicalDeviceSurfaceFormatsKHR, VkResult, VkPhysicalDevice pd, VkSurfaceKHR s, uint32_t *n, VkSurfaceFormatKHR *f) {
+@@ -1125,7 +1127,8 @@ VK(vkCmdBindVertexBuffers, void, VkCommandBuffer cb, uint32_t first, uint32_t n,
+     memcpy(c->b, b, c->n * sizeof *b); memcpy(c->o, o, c->n * sizeof *o);
+ }
+ VK(vkCmdBindIndexBuffer, void, VkCommandBuffer cb, VkBuffer b, VkDeviceSize o, VkIndexType t) { c_ib *c = rec(cb, C_IB, sizeof *c); c->b = b; c->o = o; c->t = t; }
+-VK(vkCmdSetViewport, void, VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport *v) { if (!first && n) ((c_vp *)rec(cb, C_VP, sizeof(c_vp)))->v = v[0]; }
++VK(vkCmdSetViewport, void, VkCommandBuffer cb, uint32_t first, uint32_t n, const VkViewport *v) { if (!first && n) ((c_vp *)rec(cb, C_VP, sizeof(c_vp)))->v = v[0];
++    if (!first && n) { dm_diag_gamevp[0] = (int)v[0].x; dm_diag_gamevp[1] = (int)v[0].y; dm_diag_gamevp[2] = (int)v[0].width; dm_diag_gamevp[3] = (int)v[0].height; dm_diag_vpn++; } }
+ VK(vkCmdSetScissor, void, VkCommandBuffer cb, uint32_t first, uint32_t n, const VkRect2D *r) { if (!first && n) ((c_sc *)rec(cb, C_SC, sizeof(c_sc)))->r = r[0]; }
+ VK(vkCmdDrawIndexed, void, VkCommandBuffer cb, uint32_t count, uint32_t inst, uint32_t first, int32_t voff, uint32_t first_inst) {
+     *(c_drawi *)rec(cb, C_DRAWI, sizeof(c_drawi)) = (c_drawi){count, inst, first, voff, first_inst};
+@@ -1610,6 +1613,7 @@ VKB(vkCreateSwapchainKHR, VkResult, VkDevice d, const VkSwapchainCreateInfoKHR *
+     const fmt_t *f = fmt_of(ci->imageFormat);
+     if (!f || f->pf == MTLPixelFormatInvalid) { LOG("[vk] [RED] swap chain format %d not mapped", ci->imageFormat); return VK_ERROR_FORMAT_NOT_SUPPORTED; }
+     VkSwapchainKHR sc = zalloc(sizeof *sc); sc->n = umin(umax(ci->minImageCount, 2), 4);
++    dm_diag_swap[0] = (int)ci->imageExtent.width; dm_diag_swap[1] = (int)ci->imageExtent.height;
+     @autoreleasepool {
+         for (uint32_t i = 0; i < sc->n; i++) {
+             MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:f->pf width:ci->imageExtent.width height:ci->imageExtent.height mipmapped:NO];
+@@ -1663,7 +1667,7 @@ static void frame_end(void) {
+ VKB(vkQueuePresentKHR, VkResult, VkQueue q, const VkPresentInfoKHR *pi) {
+     (void)q; dm_gfx_enter();
+     pthread_mutex_lock(&g_qmu); uint64_t v = g_ev_val; pthread_mutex_unlock(&g_qmu);
+-    int crop[4]; dm_vi_layer_crop(crop);   // the vi layer crop (hle_vi.c): Super Mario Galaxy shows the top-left 1280x720 of its 1920x1080 swapchain in handheld mode
++    int crop[4]; dm_vi_layer_crop(crop); memcpy(dm_diag_crop, crop, sizeof crop);   // the vi layer crop (hle_vi.c): Super Mario Galaxy shows the top-left 1280x720 of its 1920x1080 swapchain in handheld mode
+     for (uint32_t i = 0; i < pi->swapchainCount; i++) {
+         VkSwapchainKHR sc = pi->pSwapchains[i]; uint32_t k = pi->pImageIndices[i];
+         int fit = crop[2] > 0 && crop[3] > 0 && k < sc->n && (uint32_t)(crop[0] + crop[2]) <= sc->img[k]->w && (uint32_t)(crop[1] + crop[3]) <= sc->img[k]->h;
+diff --git a/dm/ios/Sources/front_ios.m b/dm/ios/Sources/front_ios.m
+index fcb7a344..6c52392f 100644
+--- a/dm/ios/Sources/front_ios.m
++++ b/dm/ios/Sources/front_ios.m
+@@ -23,6 +23,14 @@ const char *front_ios_device_check(void);   // main.m: why this device cannot ru
+ bool dm_show_launcher(void *view_controller, void (*done)(void));   // Launcher.swift: false = no launcher (no dm/launcher.json, or DM_LAUNCHER=0)
+ 
+ static CAMetalLayer *g_layer;
++// Diagnostic HUD state (temporary, for the Until Then picture framing): written by the graphics layer, shown by DmRootVC's diag_hud
++int dm_diag_surf[2];        // the surface's currentExtent the game is told (hle_vk.m surf_ext)
++int dm_diag_swap[2];        // the swapchain image the game presents into (hle_vk.m vkCreateSwapchainKHR)
++int dm_diag_gamevp[4];      // the last dynamic viewport the game set (hle_vk.m vkCmdSetViewport): x, y, w, h
++int dm_diag_vpn;            // how many dynamic viewports the game set
++int dm_diag_present[8];     // the present viewport x, y, w, h, the canvas w, h, and the source texture w, h (nvn_mtl.m present_viewport)
++int dm_diag_fill;           // DM_VK_FILL as the present read it
++int dm_diag_crop[4];        // the vi layer crop of the last present (hle_vk.m vkQueuePresentKHR)
+ static void front_ios_power_watch(void);
+ static void front_ios_audio_watch(void);
+ static UILabel *front_ios_fps_label(void);
+@@ -74,6 +82,7 @@ static void tv_attach(void);
+ @property (nonatomic) BOOL launched;
+ @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
+ - (void)startGame;
++- (void)diag_hud;
+ @end
+ static DmRootVC *g_root;
+ static void launcher_done(void) { [g_root startGame]; }
+@@ -123,11 +132,43 @@ static void launcher_done(void) { [g_root startGame]; }
+     [self.view addSubview:self.pad];
+     self.fps = front_ios_fps_label();   // above the pad, which hides while a controller is connected
+     if (self.fps) [self.view addSubview:self.fps];
++    [self diag_hud];   // diagnostic: the sizes the picture is made of
+     [self.view setNeedsLayout]; [self.view layoutIfNeeded];
+     UIApplication.sharedApplication.idleTimerDisabled = YES;
+     tv_attach();   // a TV connected while the launcher showed
+     front_ios_boot();
+ }
++// Diagnostic overlay (temporary, for the Until Then picture framing): the view and layer sizes, the surface and swapchain the game got, the
++// viewport it sets, and the present viewport, on the screen and in Documents/hud.txt
++- (void)diag_hud {
++    UILabel *l = [UILabel new];
++    l.numberOfLines = 0; l.userInteractionEnabled = NO; l.text = @"diag";
++    l.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightMedium];
++    l.textColor = UIColor.greenColor; l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.72];
++    l.translatesAutoresizingMaskIntoConstraints = NO;
++    [self.view addSubview:l];
++    [NSLayoutConstraint activateConstraints:@[[l.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
++                                              [l.topAnchor constraintEqualToAnchor:self.view.topAnchor],
++                                              [l.widthAnchor constraintEqualToConstant:440]]];
++    __weak UILabel *wl = l;
++    [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *t) {
++        UILabel *v = wl; if (!v || !g_root) return;
++        CGRect r = g_root.view.bounds, gf = g_root.game ? g_root.game.frame : CGRectZero;
++        CGSize dz = g_layer ? g_layer.drawableSize : CGSizeZero;
++        NSString *s = [NSString stringWithFormat:
++            @"root %.0fx%.0f game %.0fx%.0f at %.0f,%.0f\ndrawable %.0fx%.0f scale %.2f\nsurf %dx%d swap %dx%d fill %d\n"
++             "game vp %d,%d %dx%d (n %d)\npresent %d,%d %dx%d in %dx%d\nsrc %dx%d crop %d,%d %dx%d",
++            r.size.width, r.size.height, gf.size.width, gf.size.height, gf.origin.x, gf.origin.y,
++            dz.width, dz.height, g_layer ? g_layer.contentsScale : 0,
++            dm_diag_surf[0], dm_diag_surf[1], dm_diag_swap[0], dm_diag_swap[1], dm_diag_fill,
++            dm_diag_gamevp[0], dm_diag_gamevp[1], dm_diag_gamevp[2], dm_diag_gamevp[3], dm_diag_vpn,
++            dm_diag_present[0], dm_diag_present[1], dm_diag_present[2], dm_diag_present[3], dm_diag_present[4], dm_diag_present[5],
++            dm_diag_present[6], dm_diag_present[7], dm_diag_crop[0], dm_diag_crop[1], dm_diag_crop[2], dm_diag_crop[3]];
++        v.text = s;
++        NSString *doc = [NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) firstObject];
++        [s writeToFile:[doc stringByAppendingPathComponent:@"hud.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
++    }];
++}
+ - (void)viewDidLayoutSubviews {
+     [super viewDidLayoutSubviews];
+     CGRect b = self.view.bounds; if (!self.game) return;
