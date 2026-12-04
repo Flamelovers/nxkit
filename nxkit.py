@@ -15,7 +15,7 @@ Commands (run on the PC unless noted):
 
 Everything that leaves the PC is encrypted with AES-256-GCM under the kit password, so a public repository's releases and artifacts show nothing readable.
 """
-import argparse, getpass, json, os, re, secrets, shutil, struct, subprocess, sys, tempfile, time, zipfile
+import argparse, getpass, hashlib, json, os, re, secrets, shutil, struct, subprocess, sys, tempfile, time, zipfile
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -161,8 +161,74 @@ def decrypt(src, dst, password):
             if last: break
 
 
+# ---- iOS shader libraries: keep one build's for the next ----
+def hash_file(p):
+    h = hashlib.sha256()
+    with open(p, 'rb') as f:
+        for chunk in iter(lambda: f.read(1 << 20), b''): h.update(chunk)
+    return h.hexdigest()
+
+
+def shader_inputs(kit, commit, repo=None):
+    """What a Vulkan kit's iOS shader libraries are made from: the Godot cache's Smol-V files, the run-time captured SPIR-V, the decoder that turns the cache into SPIR-V (build runs it on the
+    Mac), the translator as patched, and the nxnative commit. While these are the same, the translated libraries are too: returns the fingerprint and the number of shader files"""
+    kit = Path(kit); rows, n = [], 0
+    for label, root in (('smolv', kit / 'godot-smolv'), ('captured', kit / 'game/RomFS/captured_spirv')):
+        if not root.is_dir(): continue
+        for p in sorted(root.rglob('*')):
+            if p.is_file(): rows.append(f'{label}\t{p.relative_to(root).as_posix()}\t{hash_file(p)}'); n += 1
+    for p in (HERE / 'tools/godot-smolv/smolv.cpp', HERE / 'tools/godot-smolv/decode.cpp'):
+        if p.is_file(): rows.append(f'decoder\t{p.name}\t{hash_file(p)}')
+    if repo and (Path(repo) / 'dm/gfx/tools/vk_shaders.py').is_file(): rows.append(f'translator\tvk_shaders.py\t{hash_file(Path(repo) / "dm/gfx/tools/vk_shaders.py")}')
+    rows.append(f'nxnative\t{commit}')
+    return hashlib.sha256('\n'.join(rows).encode()).hexdigest(), n
+
+
+def read_shader_ios(src, dst):
+    """An IPA's iOS Vulkan shader libraries (Payload/DmIOS.app/msl/vk), or a shader-ios folder, → dst/vk; returns how many files it copied"""
+    src, dst = Path(src), Path(dst)
+    vk, n = dst / 'vk', 0
+    if src.is_dir():
+        root = src / 'vk' if (src / 'vk').is_dir() else src
+        for p in sorted(root.rglob('*')):
+            if p.is_file():
+                d = vk / p.relative_to(root); d.parent.mkdir(parents=True, exist_ok=True); shutil.copyfile(p, d); n += 1
+    else:
+        with zipfile.ZipFile(src) as z:
+            prefix = APP + 'msl/vk/'
+            for info in z.infolist():
+                if info.filename.startswith(prefix) and not info.is_dir():
+                    d = vk / info.filename[len(prefix):]; d.parent.mkdir(parents=True, exist_ok=True); d.write_bytes(z.read(info)); n += 1
+    if not (vk / 'vk_shaders.metallib').is_file(): raise KitError(f'no iOS Vulkan shader libraries (vk/vk_shaders.metallib) in {src}')
+    return n
+
+
+def seed_shader_ios(src, kit, commit, fingerprint, shaders):
+    """The kit's shader-ios folder, which build hands build_ipa.sh as MSL_IOS, from src (an IPA or a shader-ios folder): stamped with the kit's shader inputs, so build reuses it only while
+    they match"""
+    dst = kit / 'shader-ios'
+    n = read_shader_ios(src, dst)
+    (dst / 'inputs.json').write_text(json.dumps(dict(nxnative_commit=commit, shader_inputs=fingerprint, shaders=shaders), indent=1))
+    return n
+
+
+def keep_shader_ios(ipa, work, info):
+    """The finished build's iOS shader libraries, from its slim IPA, kept in the work folder (<id>_build/shader-ios) so the next prepare puts them in its kit instead of having the cloud build
+    translate every shader again"""
+    if not info.get('shader_inputs'):
+        say('the build info has no shader input stamp: the shader libraries are not kept for the next build')
+        return
+    dst = Path(work) / 'shader-ios'
+    B_rm(dst)
+    try: n = read_shader_ios(ipa, dst)
+    except KitError as e:
+        say(f'no iOS shader libraries to keep: {e}'); return
+    (dst / 'inputs.json').write_text(json.dumps(dict(nxnative_commit=info.get('nxnative_commit'), shader_inputs=info['shader_inputs'], shaders=info.get('shader_count')), indent=1))
+    say(f'kept {n} iOS shader library files in {dst}; the next build of this game reuses them')
+
+
 # ---- PC: prepare the build kit ----
-def prepare(repo, commit, nsp_dir, keys, kit_zip, package=None, app_name=None, language=None, bundle_id=None, show_fps=True):
+def prepare(repo, commit, nsp_dir, keys, kit_zip, package=None, app_name=None, language=None, bundle_id=None, show_fps=True, shader_ios=None):
     """nxnative's main() (scripts/build_ipa_from_nsp.py) up to the first step that needs a Mac, then the kit. Returns the merge info (also saved as <id>_build/nxkit.json)"""
     B, gamemod, pg, nacp = load_nxnative(repo)
     BuildError = B.BuildError
@@ -281,7 +347,6 @@ def prepare(repo, commit, nsp_dir, keys, kit_zip, package=None, app_name=None, l
         shutil.copytree(cache, kit / 'godot-smolv')
         capture = work / 'vk_capture'
         if capture.is_dir():
-            import hashlib
             for p in sorted(capture.glob('*.spv')):
                 data = p.read_bytes()
                 if data[:4] != b'\x03\x02\x23\x07' or p.stem != hashlib.sha256(data).hexdigest()[:16]:
@@ -292,6 +357,22 @@ def prepare(repo, commit, nsp_dir, keys, kit_zip, package=None, app_name=None, l
     if gfx == 'nvn': shutil.copytree(work / 'shader/pkg', kit / 'shader/pkg')
     meta = dict(nxnative_commit=commit, game=g.id, title=f'{app:016X}', package=pkg_ver, gfx=gfx, derived=bool(derived), app_name=app_name, bundle_id=bundle_id,
                 app_version=app_version or '', language=lang, show_fps=bool(show_fps), icon=bool(icon))
+    if gfx == 'vulkan':
+        fingerprint, shaders = shader_inputs(kit, commit, repo)
+        meta.update(shader_inputs=fingerprint, shader_count=shaders)
+        cache, src = work / 'shader-ios', (Path(shader_ios).resolve() if shader_ios else work / 'shader-ios')
+        if shader_ios and not src.exists(): raise KitError(f'no such shader source: {src}')
+        stamp = {}
+        if (src / 'inputs.json').is_file():
+            try: stamp = json.loads((src / 'inputs.json').read_text())
+            except ValueError: stamp = {}
+        if src.exists() and (shader_ios or stamp.get('shader_inputs') == fingerprint):
+            n = seed_shader_ios(src, kit, commit, fingerprint, shaders)
+            say(f'kit: {n} iOS shader library files from {src}: the cloud build does not translate the {shaders:,} shaders again')
+            if shader_ios and src != cache:   # an explicit source also becomes the work folder's cache, for the builds after it
+                B_rm(cache); shutil.copytree(kit / 'shader-ios', cache)
+        elif cache.is_dir():
+            say(f'kit: the shader libraries in {cache} are from other shader inputs ({str(stamp.get("shader_inputs"))[:12]} ≠ {fingerprint[:12]}): the cloud build translates again')
     (kit / 'meta.json').write_text(json.dumps(meta, indent=1))
     zip_dir(kit, kit_zip)
     B.rmtree(kit)
@@ -353,10 +434,14 @@ def build(repo, kit_dir, out_ipa):
     try:
         if meta['gfx'] == 'vulkan':
             say(f'kit shader inputs: {sorted(p.name + ("/" if p.is_dir() else "") for p in kit.iterdir())}')
-            if (kit / 'shader-ios').is_dir():   # a kit with an earlier build's iOS shader libraries (only the app changed): no translation this run
-                ios = kit / 'shader-ios'
-                say('reusing the shader libraries in the kit (shader-ios): the game\'s shaders are not translated again')
+            ios, stamp = kit / 'shader-ios', {}
+            try: stamp = json.loads((ios / 'inputs.json').read_text())
+            except (OSError, ValueError): pass
+            want = meta.get('shader_inputs')
+            if ios.is_dir() and (ios / 'vk/vk_shaders.metallib').is_file() and (not want or stamp.get('shader_inputs') == want):
+                say(f'reusing the shader libraries in the kit (shader-ios, {stamp.get("shaders", "?")} shaders): the game\'s shaders are not translated again')
             else:
+                if ios.is_dir(): say('the kit\'s shader libraries do not match its shader inputs: translating again')
                 if (kit / 'godot-smolv').is_dir():
                     decoder = work / 'godot-smolv-decoder'
                     run(['c++', '-std=c++17', '-O2', HERE / 'tools/godot-smolv/smolv.cpp', HERE / 'tools/godot-smolv/decode.cpp', '-o', decoder])
@@ -474,10 +559,14 @@ def game_cmd(a):
     out_dir = home / 'kits'; out_dir.mkdir(parents=True, exist_ok=True)
     tag = f'kit-{time.strftime("%Y%m%d-%H%M%S")}-{secrets.token_hex(3)}'
     kit_zip, kit_enc = out_dir / f'{tag}.zip', out_dir / f'{tag}.nxk'
-    info = prepare(repo, commit, a.nsp_dir, a.keys, kit_zip, a.package, a.app_name, a.language, a.bundle_id, not a.no_fps)
+    info = prepare(repo, commit, a.nsp_dir, a.keys, kit_zip, a.package, a.app_name, a.language, a.bundle_id, not a.no_fps, a.shader_ios)
     encrypt(kit_zip, kit_enc, cfg['password']); kit_zip.unlink()
     say(f'encrypted build kit: {kit_enc.stat().st_size / 2 ** 20:.0f} MB')
-    cloud_ipa(cfg, home, kit_enc, tag, commit, lambda slim: merge(slim, info['romfs'], info['aoc'], info['zip_store'], a.out or info['ipa']))
+
+    def finish(slim):
+        merge(slim, info['romfs'], info['aoc'], info['zip_store'], a.out or info['ipa'])
+        keep_shader_ios(slim, info['work'], info)   # the next build's kit reuses these, so it skips the shader translation
+    cloud_ipa(cfg, home, kit_enc, tag, commit, finish)
     say(f'done: {a.out or info["ipa"]}')
     if not a.keep_extracted:
         say(f'deleting the extracted game files: {Path(info["work"]) / "extract"}'); B_rm(Path(info['work']) / 'extract')
@@ -668,6 +757,7 @@ def main(argv=None):
     s.add_argument('-o', '--out', help='output IPA (default: in the NSP folder)')
     s.add_argument('--app-name'); s.add_argument('--bundle-id'); s.add_argument('-l', '--language')
     s.add_argument('--no-fps', action='store_true', help='hide the frame-rate counter')
+    s.add_argument('--shader-ios', help='a shell or slim IPA of this game (or its shader-ios folder): its iOS shader libraries go into the kit, so the cloud build skips translating the shaders')
     s.add_argument('--keep-extracted', action='store_true', help='keep the extracted game files (faster next build of the same game)')
     s.add_argument('--nxnative-ref', help='nxnative commit or branch (default: the commit the patches are made for; main: the newest)')
     s = sub.add_parser('rebuild', help='build a game\'s IPA again without its NSPs, from the last build\'s files and IPA')
@@ -677,6 +767,7 @@ def main(argv=None):
     s = sub.add_parser('prepare', help='PC step: the build kit (unencrypted zip)')
     s.add_argument('repo'); s.add_argument('nsp_dir'); s.add_argument('-k', '--keys', required=True); s.add_argument('-o', '--out', required=True)
     s.add_argument('-p', '--package'); s.add_argument('--app-name'); s.add_argument('--bundle-id'); s.add_argument('-l', '--language')
+    s.add_argument('--shader-ios', help='a shell or slim IPA of this game (or its shader-ios folder): reuse its iOS shader libraries instead of translating them in the cloud build')
     s = sub.add_parser('build', help='cloud step (macOS): the slim IPA from an unpacked kit')
     s.add_argument('repo'); s.add_argument('kit_dir'); s.add_argument('-o', '--out', required=True)
     s = sub.add_parser('merge', help='PC step: slim IPA + game files → IPA')
@@ -695,7 +786,7 @@ def main(argv=None):
             repo = Path(a.repo).resolve()
             commit = run(['git', '-C', repo, 'rev-parse', 'HEAD'], capture_output=True, text=True).stdout.strip()
             if CONFIG.is_file(): tool_env(load_config()['home'])
-            prepare(repo, commit, a.nsp_dir, a.keys, Path(a.out).resolve(), a.package, a.app_name, a.language, a.bundle_id)
+            prepare(repo, commit, a.nsp_dir, a.keys, Path(a.out).resolve(), a.package, a.app_name, a.language, a.bundle_id, shader_ios=a.shader_ios)
         elif a.cmd == 'build': build(Path(a.repo).resolve(), a.kit_dir, a.out)
         elif a.cmd == 'merge':
             info = json.loads(Path(a.info).read_text())
